@@ -58,6 +58,7 @@ function suggestDx(klock,clin){
   if(/neurosensorial/i.test(clin))return'H. Neurosensorial';
   if(/mixta/i.test(clin))return'H. Mixta';
   if(/conductiva/i.test(clin))return'H. Conductiva';
+  if(/normoacusia/i.test(klock)&&!clin)return'Normal';
   return'';
 }
 function natclar(P,r){
@@ -96,7 +97,7 @@ function pulso(P,r){
   if(!au&&!fm)return false;
   r.origen='Pulso Salud';
   if(au){r.nombre=clean(right(au,/^Nombre:/));r.dni=right(au,/^HC:/);r.fecha=iso(right(au,/^Fecha:/));
-    const c=find(au,/^Cargo:/);if(c){const x=au.it.find(i=>i.x>c.x&&Math.abs(i.y-c.y)<=3);
+    const c=au.it.filter(i=>/^Cargo:/.test(i.s)).sort((a,b)=>a.y-b.y)[0];if(c){const x=au.it.filter(i=>i.x>c.x&&Math.abs(i.y-c.y)<=3&&!/:$/.test(i.s)).sort((a,b)=>a.x-b.x)[0];
       if(x)r.cargo=r.puesto=clean(au.it.filter(i=>Math.abs(i.x-x.x)<3&&i.y<=x.y+1&&i.y>x.y-10).map(i=>i.s).join(' '));}}
   const pase=P.find(p=>find(p,/^TIPO DE EXAMEN:/));r.tipo=pase?(pase.text.match(/TIPO DE EXAMEN:\s*([A-ZÁÉÍÓÚa-z-]+)/)||[,''])[1]:'';
   if(fm){const d=fm.it.filter(i=>i.s==='dBA').sort((a,b)=>a.x-b.x);
@@ -130,6 +131,17 @@ function field(r,key,label,type='text',opts){
   i.value=r[key];const mark=()=>i.classList.toggle('rev',!r[key]);i.oninput=()=>{r[key]=i.value;mark()};mark();
   return el('div',{},el('label',{},label),i);
 }
+const slots=new Map();
+function slotBox(r){const d=field(r,'slot','Va en','text',[['base','Base'],['per','Periódica']]),s=d.querySelector('select');
+  s.addEventListener('input',()=>r.manual=true);slots.set(r,s);return d}
+/* Si un trabajador tiene varios exámenes, el más antiguo es la Base y los demás Periódica */
+function ordenar(){
+  for(const r of recs){const g=recs.filter(x=>x.dni.trim()&&x.dni.trim()===r.dni.trim());
+    if(r.manual||!r.fecha||g.length<2||g.some(x=>!x.fecha||x.manual))continue;
+    const primero=r.fecha===g.map(x=>x.fecha).sort()[0];
+    r.auto=primero&&!/ingreso|pre/i.test(r.tipo);r.slot=primero?'base':'per';
+    const s=slots.get(r);if(s)s.value=r.slot;}
+}
 function card(r){
   const t=el('table');t.append(el('tr',{},el('th',{},'Vía aérea (dB)'),...HZ.map(h=>el('th',{},String(h)))));
   for(const[k,n]of[['od','Oído derecho'],['oi','Oído izquierdo']])t.append(el('tr',{},el('td',{},n),...r[k].map((v,j)=>{
@@ -140,7 +152,7 @@ function card(r){
   const c=el('details',{class:'card'},el('summary',{},titulo,st),
     el('div',{class:'grid'},field(r,'dni','DNI'),field(r,'nombre','Apellidos y nombres'),field(r,'cargo','Cargo'),field(r,'puesto','Puesto que ocupa'),
       field(r,'tipo','Tipo de examen'),field(r,'fecha','Fecha de examen','date'),
-      field(r,'slot','Va en','text',[['base','Base'],['per','Periódica']]),
+      slotBox(r),
       field(r,'dx','Dx. Audiométrico (sugerido, confirmar)','text',[['','-- elegir --'],...DX.map(d=>[d,d])])),
     el('div',{class:'scroll'},t),field(r,'espec','Especificaciones del diagnóstico','area'),
     el('p',{},el('label',{},ok,' Revisado contra el PDF ('+r.file+' · '+r.origen+')')),
@@ -159,7 +171,7 @@ async function addPdfs(list){
   for(const f of list){if(!/\.pdf$/i.test(f.name))continue;
     if(recs.some(r=>r.file===f.name)){say('Ya estaba cargado: '+f.name);continue}
     say('Leyendo '+f.name+'…');const r=await readPdf(f);recs.push(r);card(r);}
-  count();ready();
+  ordenar();count();ready();
 }
 $('xl').onchange=e=>{const f=e.target.files[0];tpl=f||null;tplName=f?f.name:'';ready()};
 $('drop').onclick=()=>$('pdf').click();$('pdf').onchange=e=>{addPdfs([...e.target.files]);e.target.value=''};
@@ -209,9 +221,14 @@ async function build(){
     const last=list[list.length-1];
     if(!read('G'+row)||serial(last.fecha)>=+read('G'+row)){
       put('A'+row,row-7);put('B'+row,dni);put('C'+row,last.nombre);put('D'+row,last.cargo);put('E'+row,last.puesto);put('F'+row,last.tipo);put('G'+row,serial(last.fecha),'date');}
+    const nombre=list.map(r=>r.nombre).sort((a,b)=>b.length-a.length)[0];
+    if(serial(last.fecha)>=+read('G'+row))put('C'+row,nombre);
     for(const slot of['base','per']){
       const g=list.filter(r=>r.slot===slot);if(!g.length)continue;
       const r=slot==='base'?g[0]:g[g.length-1];
+      // no pisar una Base ya registrada con un periódico tomado como base
+      if(slot==='base'&&r.auto&&read('H'+row)!==''){
+        if('HIJKLMNOPQRSTU'.split('').every((c,j)=>read(c+row)===[...r.od,...r.oi][j]))continue;notes.push(`${r.nombre}: se conservó la Base ya registrada; no se usó el examen del ${fdate(r.fecha)}.`);continue}
       if(g.length>1)notes.push(`${r.nombre}: hay ${g.length} exámenes en "${slot==='base'?'Base':'Periódica'}", se usó el del ${fdate(r.fecha)}.`);
       const cols=(slot==='base'?'H I J K L M N O P Q R S T U':'AF AG AH AI AJ AK AL AM AN AO AP AQ AR AS').split(' ');
       [...r.od,...r.oi].forEach((v,j)=>{if(v!==''&&!isNaN(v))put(cols[j]+row,+v)});
@@ -220,14 +237,14 @@ async function build(){
     }
     s=s.replace(new RegExp(`<row r="${row}"[^>]*>[\\s\\S]*?</row>`),x=>x
       .replace(/^<row[^>]*>/,h=>h.replace(/ ht="[^"]*"/,' ht="190"'))
-      .replace(/<c r="[^"]+"[^>]*?(?<!\/)>(?:(?!<\/c>)[\s\S])*?<\/c>/g,c=>c.includes('<f')?c.replace(/ t="\w+"/,'').replace(/<v>[\s\S]*?<\/v>/,''):c));
+      .replace(/<c r="[^"]+"[^>]*?(?<!\/)>(?:(?!<\/c>)[\s\S])*?<\/c>/g,c=>c.includes('<f')?c.replace(/^<c [^>]*>/,h=>h.replace(/ t="\w+"/,'')).replace(/<v>[\s\S]*?<\/v>/,''):c));
   }
   // mostrar columnas del diagnóstico
   for(const[col,w]of[[30,30],[31,70],[57,70]])s=s.replace(new RegExp(`<col min="${col}" max="${col}"[^>]*/>`),x=>x.replace(/ hidden="1"/,'').replace(/width="[^"]*"/,`width="${w}"`));
   st=st.replace(m[0],()=>`<cellXfs count="${n+added.length}">${m[2]}${added.join('')}</cellXfs>`);
   let wb=await zip.file('xl/workbook.xml').async('string');
   wb=/<calcPr[^>]*fullCalcOnLoad/.test(wb)?wb:wb.replace('<calcPr','<calcPr fullCalcOnLoad="1"');
-  zip.file(path,s);zip.file('xl/styles.xml',st);zip.file('xl/workbook.xml',wb);
+  const o={createFolders:false};zip.file(path,s,o);zip.file('xl/styles.xml',st,o);zip.file('xl/workbook.xml',wb,o);
   return{blob:await zip.generateAsync({type:'blob',compression:'DEFLATE'}),info:`Listo: ${nuevos} trabajador(es) nuevo(s), ${act} actualizado(s).`+(notes.length?'\n'+notes.join('\n'):'')};
 }
 $('go').onclick=async()=>{
