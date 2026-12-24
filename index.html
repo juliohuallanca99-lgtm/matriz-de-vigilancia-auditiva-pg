@@ -30,6 +30,7 @@ summary{cursor:pointer;font-size:14px;font-weight:bold;display:flex;flex-wrap:wr
 </main>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
 <script>
 pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
 const DX=['Normal','HIR Leve','HIR Moderada','HIR Severa','Otras alteraciones NDRU','Otras alteraciones NDRB','H. Neurosensorial','H. Mixta','H. Conductiva','Trauma Acústico Leve','Trauma Acústico Moderado','Trauma Acústico Severo','No Realizado','Otras Patologías'];
@@ -138,9 +139,61 @@ function msalud(P,r){
   if(/^NORMAL\.?$/i.test(concl))r.dx='Normal';
   return true;
 }
+/* ---------- PDF escaneados (formato Biosmed): reconocimiento de texto en este equipo ---------- */
+let motor=null;
+async function ocr(canvas){
+  if(!motor){const w=await Tesseract.createWorker('eng');await w.setParameters({tessedit_pageseg_mode:'6'});motor=w;}
+  return (await motor.recognize(canvas)).data;
+}
+async function dibujar(d,n,dpi,alto=1){
+  const pg=await d.getPage(n),v=pg.getViewport({scale:dpi/72}),c=document.createElement('canvas');
+  c.width=v.width;c.height=v.height*alto;await pg.render({canvasContext:c.getContext('2d'),viewport:v}).promise;return c;
+}
+async function escaneado(file,r){
+  const d=await pdfjsLib.getDocument({data:new Uint8Array(await file.arrayBuffer())}).promise,pag={};
+  for(let n=1;n<=d.numPages&&!(pag.cert&&pag.ficha&&pag.audio);n++){
+    say(`Leyendo escaneado ${file.name}: buscando página ${n} de ${d.numPages}…`);
+    const t=(await ocr(await dibujar(d,n,150,.35))).text;
+    if(!pag.cert&&/INFORME\s+APTITUD/i.test(t))pag.cert=n;
+    if(!pag.ficha&&/ANEXO\s*N.{0,3}16/i.test(t))pag.ficha=n;
+    if(!pag.audio&&/previos\s+a\s+la\s+audio|FICHA\s+DE\s+AUDIOMETR/i.test(t))pag.audio=n;
+  }
+  if(!pag.ficha)return false;
+  say(`Leyendo escaneado ${file.name}: datos y audiometría…`);
+  // la tabla de audiometría se lee dos veces; solo se acepta un valor si ambas lecturas coinciden
+  const lecturas=[];let texto='',tira=null;
+  for(const dpi of[220,250,280]){
+    const c=await dibujar(d,pag.ficha,dpi),data=await ocr(c);texto+=data.text+'\n';
+    // fila de valores: la que está debajo del encabezado de frecuencias
+    const h=data.lines.findIndex(l=>/Frec.*250|250.*500.*1000/i.test(l.text));
+    const l=h<0?null:data.lines.slice(h+1,h+4).find(l=>(l.text.match(/\d+/g)||[]).length>=12);
+    const nums=l?l.text.match(/\d+/g):[];
+    lecturas.push(nums.length===16?[nums.slice(0,8),nums.slice(8)]:null);
+    if(h>=0&&!tira){const cab=data.lines[h].bbox,y=Math.max(0,cab.y0-c.height*.025),alto=cab.y1+c.height*.03-y;
+      tira=document.createElement('canvas');tira.width=c.width;tira.height=alto;tira.getContext('2d').drawImage(c,0,y,c.width,alto,0,0,c.width,alto);r.img=tira.toDataURL('image/jpeg',.85);}
+  }
+  ['od','oi'].forEach((k,lado)=>{const v=lecturas.filter(x=>x).map(x=>x[lado].slice(1));
+    r[k]=r[k].map((_,i)=>v.map(a=>a[i]).find((n,j,t)=>t.indexOf(n)!==j&&+n<=120&&+n%5===0)||'');});
+  const cert=pag.cert?(await ocr(await dibujar(d,pag.cert,220))).text:'';
+  const uno=(t,re)=>((t.match(re)||[,''])[1]||'').trim();
+  r.nombre=clean(uno(texto,/Apellidos y Nombres\s*:?[_\s|\[]*([A-ZÁÉÍÓÚÑ ]{6,})/i));
+  // DNI: solo se acepta si todas las lecturas coinciden (al menos tres)
+  const leeDni=t=>[...t.matchAll(/PER\s*(\d{8})(?!\d)/g)].map(m=>m[1]);
+  let dnis=leeDni(texto+'\n'+cert);
+  dnis=dnis.concat(leeDni((await ocr(await dibujar(d,pag.ficha,300))).text));
+  r.dni=dnis.length>2&&dnis.every(x=>x===dnis[0])?dnis[0]:'';r.dnis=dnis;
+  r.cargo=r.puesto=clean(uno(texto,/al que Postula\s+([A-ZÁÉÍÓÚÑ \-]{3,})/));
+  r.fecha=iso(uno(texto,/Fecha de Examen\s*:?\s*(\d{2}-\d{2}-\d{4})/i));
+  r.tipo=uno(cert,/(PRE-?OCUPACIONAL|PERI[OÓ]DICO|ANUAL|RETIRO)/);
+  if(pag.audio){const t=(await ocr(await dibujar(d,pag.audio,220))).text,k=uno(t,/Klo\w*\s+modificado\s*:?\s*(.+)/i);
+    if(/NORMOA/i.test(k||t.split(/Klo\w*/i)[1]||'')&&!/hipoacusia|ruido|neurosensorial|mixta|conductiva|trauma/i.test(k)){r.dx='Normal';r.espec='KLOCKHOFF MODIFICADO: NORMOACUSIA.';}
+    else if(k){r.espec='KLOCKHOFF MODIFICADO: '+k+'.';r.dx=suggestDx(k,'');}}
+  r.origen='Escaneado leído por OCR: compare cada dato';
+  return true;
+}
 async function readPdf(file){
   const r=blank(file.name);
-  try{const P=await pages(file);if(!(natclar(P,r)||pulso(P,r)||msalud(P,r))&&P.every(p=>!p.it.length))r.origen='PDF escaneado (sin texto): llenar a mano';}catch(e){console.error(e);r.origen='No se pudo leer: llenar a mano'}
+  try{const P=await pages(file);if(!(natclar(P,r)||pulso(P,r)||msalud(P,r))&&P.every(p=>!p.it.length)){r.origen='PDF escaneado (sin texto): llenar a mano';await escaneado(file,r);}}catch(e){console.error(e);r.origen='No se pudo leer: llenar a mano'}
   r.slot=!r.tipo||/ingreso|pre/i.test(r.tipo)?'base':'per';
   return r;
 }
@@ -159,6 +212,10 @@ function slotBox(r){const d=field(r,'slot','Va en','text',[['base','Base'],['per
   s.addEventListener('input',()=>r.manual=true);slots.set(r,s);return d}
 /* Si un trabajador tiene varios exámenes, el más antiguo es la Base y los demás Periódica */
 function ordenar(){
+  // DNI dudoso de un escaneado: se completa si coincide con el de otro informe de la misma persona
+  for(const r of recs){if(r.dni||!r.dnis)continue;
+    const o=recs.find(x=>x!==r&&!x.dnis&&x.nombre===r.nombre&&x.dni.length===8&&r.dnis.some(c=>[...c].filter((n,i)=>n!==x.dni[i]).length<2));
+    if(o){r.dni=o.dni;if(r.campoDni)r.campoDni.value=o.dni;}}
   for(const r of recs){const g=recs.filter(x=>x.dni.trim()&&x.dni.trim()===r.dni.trim());
     if(r.manual||!r.fecha||g.length<2||g.some(x=>!x.fecha||x.manual))continue;
     const primero=r.fecha===g.map(x=>x.fecha).sort()[0];
@@ -177,13 +234,14 @@ function card(r){
       field(r,'tipo','Tipo de examen'),field(r,'fecha','Fecha de examen','date'),
       slotBox(r),
       field(r,'dx','Dx. Audiométrico (sugerido, confirmar)','text',[['','-- elegir --'],...DX.map(d=>[d,d])])),
-    el('div',{class:'scroll'},t),field(r,'espec','Especificaciones del diagnóstico','area'),
+    r.img?el('div',{},el('label',{},'Imagen del informe escaneado: compare los números (la imagen empieza en 250 Hz, que no se copia)'),el('img',{src:r.img,alt:'Tabla de audiometría del PDF',style:'width:100%;border:1px solid #ccc'})):'',el('div',{class:'scroll'},t),field(r,'espec','Especificaciones del diagnóstico','area'),
     el('p',{},el('label',{},ok,' Revisado contra el PDF ('+r.file+' · '+r.origen+')')),
     el('button',{class:'q',onclick:()=>{recs.splice(recs.indexOf(r),1);c.remove();ready();count()}},'Quitar este informe'));
   const estado=()=>{titulo.textContent=(r.nombre||r.file)+' · '+(r.fecha?r.fecha.split('-').reverse().join('/'):'sin fecha');
     const falta=incompleto(r);st.textContent=r.ok?'Revisado':falta?'Faltan datos':'Por revisar';st.className='st '+(r.ok?'ok':'no');};
   c.addEventListener('input',e=>{if(e.target!==ok){r.ok=false;ok.checked=false}estado();count()});
   ok.onchange=()=>{r.ok=ok.checked;estado();count()};estado();
+  r.campoDni=c.querySelector('.grid input');
   $('cards').append(c);
 }
 const incompleto=r=>[...r.od,...r.oi].some(bad)||!r.dx||!r.fecha||!r.nombre||!r.dni;
