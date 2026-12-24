@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Vigilancia Auditiva - Carga masiva</title>
+<style>
+:root{--a:#6b3f5b;--b:#f4f2f4}*{box-sizing:border-box}body{font-family:Arial,sans-serif;margin:0;background:var(--b);color:#222}
+header{background:var(--a);color:#fff;padding:14px 20px}header h1{margin:0;font-size:19px}header p{margin:4px 0 0;font-size:13px;opacity:.9}
+main{max-width:1100px;margin:auto;padding:16px}.box,.card{background:#fff;border-radius:8px;padding:14px;margin-bottom:14px;box-shadow:0 1px 3px #0002}
+label{font-size:12px;color:#555;display:block}input,select,textarea{font:inherit;font-size:13px;width:100%;padding:5px;border:1px solid #bbb;border-radius:4px}
+.drop{border:2px dashed var(--a);border-radius:8px;padding:18px;text-align:center;cursor:pointer}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px}
+table{border-collapse:collapse;width:100%;margin:10px 0}td,th{border:1px solid #ccc;padding:3px;font-size:12px;text-align:center}td input{text-align:center;border:0}
+.rev{background:#fff3b0!important}button{background:var(--a);color:#fff;border:0;border-radius:5px;padding:10px 18px;font-size:14px;cursor:pointer}
+button.q{background:#999;padding:5px 10px;font-size:12px}button:disabled{opacity:.4;cursor:default}h3{margin:0 0 8px;font-size:14px;display:flex;justify-content:space-between;gap:8px}
+summary{cursor:pointer;font-size:14px;font-weight:bold;display:flex;flex-wrap:wrap;gap:8px;align-items:center}summary .st{margin-left:auto;font-size:12px;padding:3px 8px;border-radius:10px}.st.ok{background:#d8f0d8}.st.no{background:#fff3b0}details[open] summary{margin-bottom:10px}ol{margin:8px 0 0;padding-left:20px;font-size:13px;line-height:1.6}
+#msg{font-size:13px;white-space:pre-line}.scroll{overflow-x:auto}
+</style></head><body>
+<header><h1>Matriz de Vigilancia Auditiva · Carga masiva</h1><p>Los archivos se procesan en este equipo. No se suben a ningún servidor.</p></header>
+<main>
+<details class="box" open><summary>Cómo usar</summary><ol>
+<li>Cargue el formato Excel. Para seguir avanzando, cargue el último Excel que descargó.</li>
+<li>Arrastre todos los PDF juntos (ingreso y periódicos).</li>
+<li>Abra cada informe, compare con el PDF, confirme el diagnóstico y marque <b>Revisado</b>.</li>
+<li>Descargue el Excel y guárdelo en la carpeta de Salud Ocupacional.</li></ol></details>
+<div class="box"><label>1. Formato Excel (Fo.JJC-SIG-13-24), en blanco o ya llenado</label><input type="file" id="xl" accept=".xlsx"></div>
+<div class="box"><label>2. Informes médicos en PDF (puede elegir varios)</label><div class="drop" id="drop">Arrastre aquí los PDF o haga clic</div><input type="file" id="pdf" accept=".pdf" multiple hidden></div>
+<div id="msg" class="box">Cargue el formato y los informes. Revise cada dato contra el PDF antes de exportar. En amarillo: vacío o fuera de rango.</div>
+<div id="cards"></div>
+<button id="go" disabled>3. Descargar Excel llenado</button>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script>
+pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+const DX=['Normal','HIR Leve','HIR Moderada','HIR Severa','Otras alteraciones NDRU','Otras alteraciones NDRB','H. Neurosensorial','H. Mixta','H. Conductiva','Trauma Acústico Leve','Trauma Acústico Moderado','Trauma Acústico Severo','No Realizado','Otras Patologías'];
+const HZ=[500,1000,2000,3000,4000,6000,8000];
+const $=id=>document.getElementById(id),recs=[];let tpl=null,tplName='';
+
+/* ---------- lectura de PDF ---------- */
+async function pages(file){
+  const d=await pdfjsLib.getDocument({data:new Uint8Array(await file.arrayBuffer())}).promise,out=[];
+  for(let p=1;p<=d.numPages;p++){const t=await(await d.getPage(p)).getTextContent();
+    const it=t.items.filter(i=>i.str.trim()).map(i=>({x:i.transform[4],y:i.transform[5],s:i.str.trim()}));
+    out.push({it,text:it.map(i=>i.s).join(' ')});}
+  return out;
+}
+const find=(pg,re)=>pg&&pg.it.find(i=>re.test(i.s));
+function right(pg,re,tol=4){const l=find(pg,re);if(!l)return'';
+  const c=pg.it.filter(i=>i!==l&&i.x>l.x&&Math.abs(i.y-l.y)<=tol).sort((a,b)=>a.x-b.x)[0];return c?c.s:'';}
+const num=s=>/^-?\d{1,3}$/.test(s)?s:'';
+const iso=s=>{const m=(s||'').match(/(\d{2})[\/\-](\d{2})[\/\-](\d{4})/);return m?`${m[3]}-${m[2]}-${m[1]}`:''};
+const clean=s=>(s||'').replace(/,/g,'').replace(/\s+/g,' ').trim().toUpperCase();
+const pick=(t,re)=>(t.match(re)||[''])[0].trim();
+
+function blank(file){return{file,dni:'',nombre:'',cargo:'',puesto:'',tipo:'',fecha:'',od:Array(7).fill(''),oi:Array(7).fill(''),dx:'',espec:'',slot:'base',origen:'Sin reconocer: llenar a mano'}}
+function suggestDx(klock,clin){
+  if(/no debidas? a ruido/i.test(klock))return /bilateral/i.test(klock)?'Otras alteraciones NDRB':'Otras alteraciones NDRU';
+  if(/neurosensorial/i.test(clin))return'H. Neurosensorial';
+  if(/mixta/i.test(clin))return'H. Mixta';
+  if(/conductiva/i.test(clin))return'H. Conductiva';
+  return'';
+}
+function natclar(P,r){
+  const a=P.find(p=>/GRAFICA DE AUDIOMETRIA TONAL/.test(p.text));if(!a)return false;
+  r.origen='Natclar';
+  r.dni=right(a,/^DNI\s*:/);r.nombre=clean(right(a,/^Apellidos y Nombres/));
+  r.cargo=r.puesto=clean(right(a,/^Puesto\s*:/));r.tipo=right(a,/^Tipo de Examen/);
+  r.fecha=iso(pick(a.text,/(?<!Reporte: )\b\d{2}\/\d{2}\/\d{4}\b/));
+  const ac=a.it.filter(i=>i.s==='AC');
+  const heads=['.500','1K','2K','3K','4K','6K','8K'];
+  ac.sort((p,q)=>p.x-q.x).slice(0,2).forEach((lab,side)=>{
+    const lo=lab.x,hi=side===0&&ac[1]?ac[1].x:1e4,inside=i=>i.x>lo&&i.x<hi;
+    const vals=heads.map(h=>{const c=a.it.find(i=>i.s===h&&inside(i));if(!c)return'';
+      const v=a.it.find(i=>inside(i)&&Math.abs(i.y-lab.y)<=6&&Math.abs(i.x-c.x)<=7&&num(i.s));return v?v.s:'';});
+    r[side?'oi':'od']=vals;});
+  const all=P.map(p=>p.text).join(' ');
+  const clin=a.it.filter(i=>/^-\s*H\d\d/.test(i.s)).map(i=>i.s.replace(/^-\s*/,''));
+  const kl=a.it.filter(i=>/Klockhoff/.test(i.s)&&/^-/.test(i.s)).map(i=>i.s.replace(/^-\s*/,''));
+  const lines=[];
+  if(clin.length)lines.push(`INTERPRETACION CLINICA: OD: ${clin[0]}. OI: ${clin[1]||''}.`);
+  if(kl.length)lines.push(`INTERPRETACION OCUPACIONAL: OD: ${kl[0]}. OI: ${kl[1]||''}.`);
+  for(const p of P){
+    if(!/Logoaudiometr[ií]a -|Umbrales Auditivos|protección auditiva estricta/.test(p.text))continue;
+    const rows={};for(const i of p.it)(rows[Math.round(i.y/3)]=rows[Math.round(i.y/3)]||[]).push(i);
+    for(const k of Object.keys(rows).sort((a,b)=>b-a)){
+      const l=rows[k].sort((a,b)=>a.x-b.x).map(i=>i.s).join(' ').replace(/^-\s*/,'').replace(/\s+-$/,'');
+      if(/^(Logoaudiometría|Umbrales Auditivos|Se recomienda uso de protección auditiva)/.test(l))lines.push(l);}
+  }
+  const ic=pick(all,/Hipoacusia neurosensorial bilateral Leve\. Evaluado.*?Control: \d\d\/\d\d\/\d{4}\./);
+  if(ic)lines.push('INTERCONSULTA: '+ic);
+  r.espec=lines.join('\n');r.dx=suggestDx(kl.join(' '),clin.join(' '));
+  return true;
+}
+function pulso(P,r){
+  const au=P.find(p=>/FICHA DE AUDIOMETRIA/.test(p.text)),fm=P.find(p=>p.it.filter(i=>i.s==='dBA').length>=2);
+  if(!au&&!fm)return false;
+  r.origen='Pulso Salud';
+  if(au){r.nombre=clean(right(au,/^Nombre:/));r.dni=right(au,/^HC:/);r.fecha=iso(right(au,/^Fecha:/));
+    const c=find(au,/^Cargo:/);if(c){const x=au.it.find(i=>i.x>c.x&&Math.abs(i.y-c.y)<=3);
+      if(x)r.cargo=r.puesto=clean(au.it.filter(i=>Math.abs(i.x-x.x)<3&&i.y<=x.y+1&&i.y>x.y-10).map(i=>i.s).join(' '));}}
+  const pase=P.find(p=>find(p,/^TIPO DE EXAMEN:/));r.tipo=pase?(pase.text.match(/TIPO DE EXAMEN:\s*([A-ZÁÉÍÓÚa-z-]+)/)||[,''])[1]:'';
+  if(fm){const d=fm.it.filter(i=>i.s==='dBA').sort((a,b)=>a.x-b.x);
+    d.slice(0,2).forEach((lab,side)=>{const hi=side===0?d[1].x:1e4;
+      const v=fm.it.filter(i=>i.x>lab.x&&i.x<hi&&Math.abs(i.y-lab.y)<=3&&num(i.s)).sort((a,b)=>a.x-b.x).map(i=>i.s);
+      if(v.length===7)r[side?'oi':'od']=v;});}
+  const kl=right(au,/^7\. Interpretación/),lines=[];
+  if(kl)lines.push('KLOCKHOFF MODIFICADO: '+kl+'.');
+  if(au){const c=find(au,/^Comentarios:/),h=find(au,/^8\. Recomendaciones/);
+    if(c&&h){const col=au.it.filter(i=>i.x>c.x+100&&i.y<h.y-3&&i.y>c.y-12);
+      const rec=col.filter(i=>i.y>c.y+4).map(i=>i.s).join(' '),com=col.filter(i=>i.y<=c.y+4).map(i=>i.s).join(' ');
+      if(rec)lines.push('RECOMENDACIONES: '+rec+'.');if(com)lines.push('COMENTARIOS: '+com+'.');}}
+  let h9='';for(const p of P){const i=find(p,/^H9\d\.\d.*HIPOACUSIA/);if(i){h9=i.s.replace(/\s*-\s*$/,'');break}}
+  if(h9)lines.push('FICHA MEDICA: '+h9+'.');
+  r.espec=lines.join('\n');r.dx=suggestDx(kl,h9);
+  return true;
+}
+async function readPdf(file){
+  const r=blank(file.name);
+  try{const P=await pages(file);natclar(P,r)||pulso(P,r);}catch(e){console.error(e);r.origen='No se pudo leer: llenar a mano'}
+  r.slot=!r.tipo||/ingreso|pre/i.test(r.tipo)?'base':'per';
+  return r;
+}
+
+/* ---------- pantalla ---------- */
+const bad=v=>v===''||isNaN(v)||+v<-10||+v>120||+v%5!==0;
+function el(tag,attrs={},...kids){const e=document.createElement(tag);for(const k in attrs)k.startsWith('on')?e[k]=attrs[k]:e.setAttribute(k,attrs[k]);e.append(...kids);return e}
+function field(r,key,label,type='text',opts){
+  let i;if(opts){i=el('select');for(const[v,t]of opts)i.append(el('option',{value:v},t));}
+  else i=el(type==='area'?'textarea':'input',type==='area'?{rows:5}:{type});
+  i.value=r[key];const mark=()=>i.classList.toggle('rev',!r[key]);i.oninput=()=>{r[key]=i.value;mark()};mark();
+  return el('div',{},el('label',{},label),i);
+}
+function card(r){
+  const t=el('table');t.append(el('tr',{},el('th',{},'Vía aérea (dB)'),...HZ.map(h=>el('th',{},String(h)))));
+  for(const[k,n]of[['od','Oído derecho'],['oi','Oído izquierdo']])t.append(el('tr',{},el('td',{},n),...r[k].map((v,j)=>{
+    const i=el('input',{inputmode:'numeric','aria-label':n+' '+HZ[j]});i.value=v;const td=el('td',{},i);
+    const mark=()=>td.classList.toggle('rev',bad(r[k][j]));i.oninput=()=>{r[k][j]=i.value.trim();mark()};mark();return td})));
+  const st=el('span',{class:'st'}),ok=el('input',{type:'checkbox',style:'width:auto'});ok.checked=!!r.ok;
+  const titulo=el('span');
+  const c=el('details',{class:'card'},el('summary',{},titulo,st),
+    el('div',{class:'grid'},field(r,'dni','DNI'),field(r,'nombre','Apellidos y nombres'),field(r,'cargo','Cargo'),field(r,'puesto','Puesto que ocupa'),
+      field(r,'tipo','Tipo de examen'),field(r,'fecha','Fecha de examen','date'),
+      field(r,'slot','Va en','text',[['base','Base'],['per','Periódica']]),
+      field(r,'dx','Dx. Audiométrico (sugerido, confirmar)','text',[['','-- elegir --'],...DX.map(d=>[d,d])])),
+    el('div',{class:'scroll'},t),field(r,'espec','Especificaciones del diagnóstico','area'),
+    el('p',{},el('label',{},ok,' Revisado contra el PDF ('+r.file+' · '+r.origen+')')),
+    el('button',{class:'q',onclick:()=>{recs.splice(recs.indexOf(r),1);c.remove();ready();count()}},'Quitar este informe'));
+  const estado=()=>{titulo.textContent=(r.nombre||r.file)+' · '+(r.fecha?r.fecha.split('-').reverse().join('/'):'sin fecha');
+    const falta=incompleto(r);st.textContent=r.ok?'Revisado':falta?'Faltan datos':'Por revisar';st.className='st '+(r.ok?'ok':'no');};
+  c.addEventListener('input',e=>{if(e.target!==ok){r.ok=false;ok.checked=false}estado();count()});
+  ok.onchange=()=>{r.ok=ok.checked;estado();count()};estado();
+  $('cards').append(c);
+}
+const incompleto=r=>[...r.od,...r.oi].some(bad)||!r.dx||!r.fecha||!r.nombre||!r.dni;
+const count=()=>{if(recs.length)say(recs.length+' informe(s) · '+recs.filter(r=>r.ok).length+' revisado(s) · '+recs.filter(incompleto).length+' con datos faltantes o fuera de rango.')};
+const ready=()=>{$('go').disabled=!(tpl&&recs.length)};
+const say=t=>{$('msg').textContent=t};
+async function addPdfs(list){
+  for(const f of list){if(!/\.pdf$/i.test(f.name))continue;
+    if(recs.some(r=>r.file===f.name)){say('Ya estaba cargado: '+f.name);continue}
+    say('Leyendo '+f.name+'…');const r=await readPdf(f);recs.push(r);card(r);}
+  count();ready();
+}
+$('xl').onchange=e=>{const f=e.target.files[0];tpl=f||null;tplName=f?f.name:'';ready()};
+$('drop').onclick=()=>$('pdf').click();$('pdf').onchange=e=>{addPdfs([...e.target.files]);e.target.value=''};
+$('drop').ondragover=e=>e.preventDefault();$('drop').ondrop=e=>{e.preventDefault();addPdfs([...e.dataTransfer.files])};
+window.onbeforeunload=()=>recs.length?true:undefined;
+
+/* ---------- escritura del Excel (edita el XML para conservar formato y logo) ---------- */
+const esc=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g,'');
+const unesc=s=>s.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&apos;/g,"'").replace(/&#(\d+);/g,(m,n)=>String.fromCharCode(n)).replace(/&amp;/g,'&');
+const cellRe=ref=>new RegExp(`<c r="${ref}"(?=[ />])([^>]*?)(?:/>|>([\\s\\S]*?)</c>)`);
+const texts=x=>unesc([...x.matchAll(/<t(?: [^>]*)?>([\s\S]*?)<\/t>/g)].map(m=>m[1]).join(''));
+async function build(){
+  const zip=await JSZip.loadAsync(await tpl.arrayBuffer());
+  const path='xl/worksheets/sheet1.xml';
+  let s=await zip.file(path).async('string'),st=await zip.file('xl/styles.xml').async('string');
+  const ssF=zip.file('xl/sharedStrings.xml'),ss=ssF?[...(await ssF.async('string')).matchAll(/<si>([\s\S]*?)<\/si>/g)].map(m=>texts(m[1])):[];
+  const read=ref=>{const m=s.match(cellRe(ref));if(!m||!m[2])return'';
+    if(/t="s"/.test(m[1]))return ss[+m[2].match(/<v>(\d+)/)[1]]||'';
+    if(/t="inlineStr"/.test(m[1]))return texts(m[2]);
+    return (m[2].match(/<v>([\s\S]*?)<\/v>/)||[,''])[1];};
+  if(read('B7').trim()!=='DNI')throw Error('El Excel no es el formato Fo.JJC-SIG-13-24.');
+  // estilos con texto ajustado y fecha
+  const m=st.match(/<cellXfs count="(\d+)">([\s\S]*?)<\/cellXfs>/),n=+m[1],xfs=m[2].match(/<xf [^>]*?\/>|<xf [^>]*>[\s\S]*?<\/xf>/g),added=[],cache={};
+  function style(ref,kind){const a=s.match(cellRe(ref))[1],base=+((a.match(/s="(\d+)"/)||[,0])[1]),k=base+kind;
+    if(!(k in cache)){let x=xfs[base]||added[base-n];
+      if(kind==='date')x=x.replace(/numFmtId="\d+"/,'numFmtId="14" applyNumberFormat="1"').replace(/( applyNumberFormat="1")([^>]*?)\1/,'$1$2');
+      else x=/wrapText=/.test(x)?x:x.replace('<alignment ','<alignment wrapText="1" ').replace('horizontal="center" vertical',kind==='left'?'horizontal="left" vertical':'horizontal="center" vertical');
+      cache[k]=n+added.length;added.push(x);}
+    return cache[k];}
+  function put(ref,val,kind){if(val===''||val==null)return;
+    const re=cellRe(ref),mm=s.match(re);if(!mm)throw Error('Falta la celda '+ref+' en el formato.');
+    const sid=kind?style(ref,kind):(mm[1].match(/s="(\d+)"/)||[])[1],a=sid===undefined?'':` s="${sid}"`;
+    const c=typeof val==='number'?`<c r="${ref}"${a}><v>${val}</v></c>`:`<c r="${ref}"${a} t="inlineStr"><is><t xml:space="preserve">${esc(val)}</t></is></c>`;
+    s=s.replace(re,()=>c);}
+  const rows={},notes=[];let free=[];
+  for(let i=8;i<=232;i++){const d=read('B'+i).trim();if(d)rows[d.padStart(8,'0')]=i;else if(!read('C'+i))free.push(i);}
+  const people={};
+  for(const r of recs){if(!/^\w{8,12}$/.test(r.dni.trim()))throw Error('Revise el DNI de: '+r.file);
+    (people[r.dni.trim()]=people[r.dni.trim()]||[]).push(r);}
+  const serial=d=>d?Math.round((Date.parse(d)-Date.UTC(1899,11,30))/864e5):'';
+  const fdate=d=>d?d.split('-').reverse().join('/'):'sin fecha';
+  let nuevos=0,act=0;
+  for(const[dni,list]of Object.entries(people)){
+    let row=rows[dni.padStart(8,'0')];
+    if(row)act++;else{row=free.shift();if(!row)throw Error('No quedan filas libres (8 a 232).');nuevos++;}
+    list.sort((a,b)=>a.fecha.localeCompare(b.fecha));
+    const last=list[list.length-1];
+    if(!read('G'+row)||serial(last.fecha)>=+read('G'+row)){
+      put('A'+row,row-7);put('B'+row,dni);put('C'+row,last.nombre);put('D'+row,last.cargo);put('E'+row,last.puesto);put('F'+row,last.tipo);put('G'+row,serial(last.fecha),'date');}
+    for(const slot of['base','per']){
+      const g=list.filter(r=>r.slot===slot);if(!g.length)continue;
+      const r=slot==='base'?g[0]:g[g.length-1];
+      if(g.length>1)notes.push(`${r.nombre}: hay ${g.length} exámenes en "${slot==='base'?'Base':'Periódica'}", se usó el del ${fdate(r.fecha)}.`);
+      const cols=(slot==='base'?'H I J K L M N O P Q R S T U':'AF AG AH AI AJ AK AL AM AN AO AP AQ AR AS').split(' ');
+      [...r.od,...r.oi].forEach((v,j)=>{if(v!==''&&!isNaN(v))put(cols[j]+row,+v)});
+      put((slot==='base'?'AD':'BD')+row,r.dx,'center');
+      put((slot==='base'?'AE':'BE')+row,`${r.tipo||'Examen'} ${fdate(r.fecha)} (Cargo: ${r.cargo}).\n${r.espec}`,'left');
+    }
+    s=s.replace(new RegExp(`<row r="${row}"[^>]*>[\\s\\S]*?</row>`),x=>x
+      .replace(/^<row[^>]*>/,h=>h.replace(/ ht="[^"]*"/,' ht="190"'))
+      .replace(/<c r="[^"]+"[^>]*?(?<!\/)>(?:(?!<\/c>)[\s\S])*?<\/c>/g,c=>c.includes('<f')?c.replace(/ t="\w+"/,'').replace(/<v>[\s\S]*?<\/v>/,''):c));
+  }
+  // mostrar columnas del diagnóstico
+  for(const[col,w]of[[30,30],[31,70],[57,70]])s=s.replace(new RegExp(`<col min="${col}" max="${col}"[^>]*/>`),x=>x.replace(/ hidden="1"/,'').replace(/width="[^"]*"/,`width="${w}"`));
+  st=st.replace(m[0],()=>`<cellXfs count="${n+added.length}">${m[2]}${added.join('')}</cellXfs>`);
+  let wb=await zip.file('xl/workbook.xml').async('string');
+  wb=/<calcPr[^>]*fullCalcOnLoad/.test(wb)?wb:wb.replace('<calcPr','<calcPr fullCalcOnLoad="1"');
+  zip.file(path,s);zip.file('xl/styles.xml',st);zip.file('xl/workbook.xml',wb);
+  return{blob:await zip.generateAsync({type:'blob',compression:'DEFLATE'}),info:`Listo: ${nuevos} trabajador(es) nuevo(s), ${act} actualizado(s).`+(notes.length?'\n'+notes.join('\n'):'')};
+}
+$('go').onclick=async()=>{
+  const faltan=recs.filter(r=>!r.ok||incompleto(r));
+  if(faltan.length&&!confirm('Sin revisar o con datos faltantes:\n'+faltan.map(r=>r.file).join('\n')+'\n¿Exportar de todos modos?'))return;
+  try{const{blob,info}=await build();const a=el('a',{href:URL.createObjectURL(blob),download:'Vigilancia_Auditiva_llenado.xlsx'});a.click();say(info);scrollTo(0,0)}
+  catch(e){say('No se pudo exportar: '+e.message);scrollTo(0,0)}
+};
+</script></body></html>
