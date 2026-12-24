@@ -54,7 +54,8 @@ const pick=(t,re)=>(t.match(re)||[''])[0].trim();
 
 function blank(file){return{file,dni:'',nombre:'',cargo:'',puesto:'',tipo:'',fecha:'',od:Array(7).fill(''),oi:Array(7).fill(''),dx:'',espec:'',slot:'base',origen:'Sin reconocer: llenar a mano'}}
 function suggestDx(klock,clin){
-  if(/no debidas? a ruido/i.test(klock))return /bilateral/i.test(klock)?'Otras alteraciones NDRB':'Otras alteraciones NDRU';
+  const nd=(klock.match(/no debidas? a ruido/gi)||[]).length;
+  if(nd)return nd>1||/bilateral/i.test(klock)?'Otras alteraciones NDRB':'Otras alteraciones NDRU';
   if(/neurosensorial/i.test(clin))return'H. Neurosensorial';
   if(/mixta/i.test(clin))return'H. Mixta';
   if(/conductiva/i.test(clin))return'H. Conductiva';
@@ -104,7 +105,8 @@ function pulso(P,r){
     d.slice(0,2).forEach((lab,side)=>{const hi=side===0?d[1].x:1e4;
       const v=fm.it.filter(i=>i.x>lab.x&&i.x<hi&&Math.abs(i.y-lab.y)<=3&&num(i.s)).sort((a,b)=>a.x-b.x).map(i=>i.s);
       if(v.length===7)r[side?'oi':'od']=v;});}
-  const kl=right(au,/^7\. Interpretación/),lines=[];
+  const l7=find(au,/^7\. Interpretación/),lines=[];
+  const kl=l7?au.it.filter(i=>i.x>l7.x+100&&Math.abs(i.y-l7.y)<=8).sort((a,b)=>b.y-a.y||a.x-b.x).map(i=>i.s).join(' '):'';
   if(kl)lines.push('KLOCKHOFF MODIFICADO: '+kl+'.');
   if(au){const c=find(au,/^Comentarios:/),h=find(au,/^8\. Recomendaciones/);
     if(c&&h){const col=au.it.filter(i=>i.x>c.x+100&&i.y<h.y-3&&i.y>c.y-12);
@@ -115,9 +117,30 @@ function pulso(P,r){
   r.espec=lines.join('\n');r.dx=suggestDx(kl,h9);
   return true;
 }
+function msalud(P,r){
+  const au=P.find(p=>/FICHA DE EVALUACI[OÓ]N AUDIOM[EÉ]TRICA/.test(p.text));if(!au)return false;
+  r.origen='Médicos Salud';
+  const all=P.map(p=>p.text).join(' ');
+  for(const p of P){if(!r.nombre)r.nombre=clean(right(p,/^Se[ñn]or:/));}
+  r.dni=(all.match(/PER\s*(\d{8})/)||all.match(/HISTORIA CL[IÍ]NICA:\s*(\d{8})/)||[,''])[1];
+  r.fecha=iso(pick(au.text,/\b\d{2}-\d{2}-\d{4}\b/));
+  r.cargo=r.puesto=clean(right(au,/^OCUPACI[OÓ]N/));
+  r.tipo=(all.match(/Tipo de Examen\s+(PRE-?OCUPACIONAL|PERI[OÓ]DICO|ANUAL|RETIRO)/i)||[,''])[1];
+  // en este formato el oído izquierdo va a la izquierda y el derecho a la derecha
+  const labs=au.it.filter(i=>/^VIA AEREA/.test(i.s)).sort((a,b)=>a.x-b.x),hi=find(au,/OIDO IZQUIERDO/),hd=find(au,/OIDO DERECHO/);
+  if(labs.length===2&&hi&&hd&&hi.x<hd.x)labs.forEach((lab,n)=>{const end=n===0?labs[1].x:1e4;
+    const v=au.it.filter(i=>i.x>=lab.x&&i.x<end&&Math.abs(i.y-lab.y)<=3).sort((a,b)=>a.x-b.x)
+      .flatMap(i=>i.s.replace(/^VIA AEREA:?/,'').trim().split(/\s+/)).filter(x=>num(x));
+    if(v.length===9)r[n===0?'oi':'od']=v.slice(2);});
+  const c=find(au,/^CONCLUSIONES/);
+  const rc=find(au,/^RECOMENDACIONES/),concl=c&&rc?au.it.filter(i=>i.y<c.y-3&&i.y>rc.y+3&&Math.abs(i.x-c.x)<5).map(i=>i.s).join(' '):'';
+  if(concl)r.espec='CONCLUSION AUDIOMETRICA: '+concl+'.';
+  if(/^NORMAL\.?$/i.test(concl))r.dx='Normal';
+  return true;
+}
 async function readPdf(file){
   const r=blank(file.name);
-  try{const P=await pages(file);natclar(P,r)||pulso(P,r);}catch(e){console.error(e);r.origen='No se pudo leer: llenar a mano'}
+  try{const P=await pages(file);if(!(natclar(P,r)||pulso(P,r)||msalud(P,r))&&P.every(p=>!p.it.length))r.origen='PDF escaneado (sin texto): llenar a mano';}catch(e){console.error(e);r.origen='No se pudo leer: llenar a mano'}
   r.slot=!r.tipo||/ingreso|pre/i.test(r.tipo)?'base':'per';
   return r;
 }
